@@ -21,6 +21,7 @@ class RelayResponse(BaseModel):
     expected_items: list[str]
     reply_summary: str | None = None
     cited_note_ids: list[str]
+    cited_artifact_ids: list[str] = Field(default_factory=list)
     owner_notified_at: datetime | None = None
     voice_reminded_at: datetime | None = None
     version: int
@@ -34,6 +35,7 @@ class ConfirmReplyRelayRequest(BaseModel):
     reply_summary: str = Field(min_length=1, max_length=2000)
     expected_version: int = Field(ge=1)
     cited_note_ids: list[str] = Field(default_factory=list, max_length=50)
+    cited_artifact_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 class CloseRelayRequest(BaseModel):

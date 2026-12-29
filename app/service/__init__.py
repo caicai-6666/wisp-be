@@ -9,12 +9,17 @@ from .artifact import (
 from .auth import (
     AuthService,
     AuthenticatedEmployee,
+    RedisSessionStore,
+    RedisWebSocketTicketStore,
     WS_APP_SUBPROTOCOL,
     WS_TICKET_SUBPROTOCOL_PREFIX,
-    WebSocketTicketStore,
+    extract_bearer_token,
     get_current_employee,
-    issue_access_token,
-    verify_access_token,
+)
+from .client_events import (
+    ActiveSurface,
+    ClientEventHub,
+    EventSubscription,
 )
 from .errors import (
     AuthenticationError,
@@ -22,17 +27,27 @@ from .errors import (
     BusinessConflictError,
     BusinessPolicyError,
     InvalidInputError,
+    RateLimitError,
     ResourceNotFoundError,
     ServiceError,
     ServiceUnavailableError,
     map_repository_error,
 )
+from .event import EventService
 from .guidance_note import GuidanceNoteService
+from .reference import (
+    ExternalReferenceService,
+    ResolvedChatCitations,
+    ResolvedReferenceItem,
+    TurnCitationView,
+    summarize_title,
+)
 from .relay import ColleagueCandidate, RelayAction, RelayListItem, RelayResolutionOutcome, RelayService
 from .voice import VoiceBridgeRegistry, WispVoiceHandler, build_presence_runtime
 from .work_note import WorkNoteService
 
 __all__ = [
+    "ActiveSurface",
     "ArtifactService",
     "AuthService",
     "AuthenticatedEmployee",
@@ -40,28 +55,37 @@ __all__ = [
     "AuthorizationError",
     "BusinessConflictError",
     "BusinessPolicyError",
+    "ClientEventHub",
     "ColleagueCandidate",
+    "EventService",
+    "EventSubscription",
+    "ExternalReferenceService",
     "GuidanceNoteService",
     "InspectedArtifactChunk",
     "InvalidInputError",
+    "RateLimitError",
+    "RedisSessionStore",
+    "RedisWebSocketTicketStore",
     "RelayAction",
     "RelayListItem",
     "RelayResolutionOutcome",
     "RelayService",
+    "ResolvedChatCitations",
+    "ResolvedReferenceItem",
     "ResourceNotFoundError",
     "ServiceError",
     "ServiceUnavailableError",
+    "TurnCitationView",
     "UploadedArtifactResult",
     "VoiceBridgeRegistry",
     "WS_APP_SUBPROTOCOL",
     "WS_TICKET_SUBPROTOCOL_PREFIX",
-    "WebSocketTicketStore",
     "WispVoiceHandler",
     "WorkNoteService",
     "build_presence_runtime",
+    "extract_bearer_token",
     "format_artifact_supplemental",
     "get_current_employee",
-    "issue_access_token",
     "map_repository_error",
-    "verify_access_token",
+    "summarize_title",
 ]

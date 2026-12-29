@@ -22,13 +22,14 @@
 
 ## 3. 工具参数描述
 
-每个模型可见函数工具的参数（包括嵌套对象属性和动态字典属性），都必须在**实际发送给模型的 JSON Schema** 对应字段上提供非空且准确的 `description`：
+每个模型可见函数工具的总描述及参数（包括嵌套对象属性、动态字典属性和数组元素），都必须在**实际发送给模型的 JSON Schema** 上提供非空、准确且面向模型视角的说明：
 
-- 说明字段的业务含义、合法来源、取值范围以及省略或 `null` 时的语义；存在歧义时提供一个简短示例。
-- 动态字典必须在 `additionalProperties` 的值 Schema 中说明条目的含义。
-- 工具总体描述、代码字段名或代码 docstring 不能替代 JSON Schema 字段级说明。
-- 工具 Schema 与执行参数校验模型应来自同一注册项，启动注册或自动化测试中递归检查 `definitions`/`$defs`、`properties`、`items`、`anyOf` 与 `additionalProperties`，拒绝重复工具名并拒绝未知字段。
-- 工具总体描述应遵循“适用时机 → 单次调用行为与返回值 → 调用后如何衔接”的顺序，只保留影响模型选型或正确传参的失败边界，不把内部实现流程写入工具说明。
+- **单一描述源**：项目自定义工具的总体说明必须直接写在对应 Pydantic 参数类的类 docstring（`"""..."""`）中，注册 `RegisteredTool` 时统一通过 `app.tool.common.tool_description_from_model(ArgumentsModel)` 读取；若同一工具名在不同场景下需要差异化说明（如主会话与仅允许使用已授权可共享笔记自动评估来信的场景），通过参数类继承子类承载专属 docstring。
+- **消除重复 Schema 元数据**：顶层参数模型使用 `json_schema_extra=compact_tool_json_schema`（嵌套子模型使用 `compact_nested_json_schema`），移除 Pydantic 重复复制到 `parameters.description` 的总描述与自动生成的 Schema `title` 元数据（完整保留 `function.description`、`$defs` 子模型说明、全部字段/数组说明、约束及 `properties` 下名为 `title` 的真实业务字段），避免挤占有限动态上下文余量。
+- **四段式模型视角文案风格**：① 开头统一以“当你需要……时，使用这个工具。”明确使用时机；② 说明一次调用做什么、返回哪些关键信息；③ 说明调用成功后应衔接的下一工具、翻页/续接方式或调用 `finish_task` 结束（必要时给贴合业务的短示例）；④ 只保留影响模型选择或正确传参的失败边界（前置条件、权限/脱敏红线、失败时不能声称已成功）。
+- **严禁内部工程术语外泄**：工具总体描述、嵌套模型 docstring、字段与数组元素描述中均不得出现内部开发阶段代号、变量名、方案编号或服务端实现细节（如 `Step 0`、`Step 1a`、`Step 1b`、`Step 2`、`Stage 2`、`S_frozen`、`（4A）`、`方案 A`、`T-019`、`剥洋葱`、`服务端强校验`、`服务端保存`、`服务端 BFS`、`完整幂等键`、`受限评估视图`）。
+- **字段、动态字典与数组元素精确自描述**：每个 `Field(description=...)` 必须说明业务含义、合法取值来源（与实际上下文或前置工具反馈一致）、格式与范围、以及省略或 `null` 时的语义（歧义参数如 UTC ISO-8601 时间、`offset`/`next_offset`、`chunk_index`、`slot_tag` 与多值枚举须给短示例或逐值解释）；动态字典在 `additionalProperties` 值 Schema 中说明条目含义；全部 `list[...]` 参数（含 `list[BaseModel]`）统一在 Pydantic 模型自身通过 `Annotated[..., Field(description=...)]` 声明元素说明，严禁依赖兜底占位文案 `"列表元素值。"`（`enrich_registered_tool` 仅用于包装无法修改源码的上游内置工具如 `workspace_*` / `hy-memory`）。
+- 工具 Schema 与执行参数校验模型必须来自同一注册项，启动注册或自动化测试中递归检查 `$defs`/`definitions`、`properties`、`items`、`anyOf`/`oneOf`/`allOf` 与 `additionalProperties`，拒绝重复工具名、拒绝未知字段（`extra="forbid"`）并禁止泄露身份隔离字段。
 
 ---
 

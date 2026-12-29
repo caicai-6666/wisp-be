@@ -70,13 +70,14 @@ class FakeChatProvider:
         json_schema: Any = None,
         on_tool_delta: Any = None,
     ) -> MLLMCompletion:
-        _ = (tool_choice, generation, json_schema)
+        _ = (tool_choice, json_schema)
         call_index = len(self.calls)
         self.calls.append(
             {
                 "index": call_index,
                 "messages": deepcopy(messages),
                 "tools": deepcopy(tools) if tools is not None else None,
+                "generation": deepcopy(generation),
             }
         )
         if self._queue:

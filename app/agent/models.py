@@ -10,6 +10,7 @@ from agent_core import (
     DASHSCOPE_PROFILE,
     DEEPSEEK_PROFILE,
     ENTRANCE_PROFILE,
+    GenerationSettings,
     Models,
     OpenAIChatClient,
     OpenAIChatSettings,
@@ -19,6 +20,7 @@ from agent_core import (
     local_token_counter,
 )
 
+from app.config.entrance import validate_and_load_http_entrance_pass
 from app.config.llm import LLMProfileName, LLMSettings
 
 _PROFILE_MAP: dict[LLMProfileName, Any] = {
@@ -45,14 +47,20 @@ def build_agent_models(
     if not llm_settings.is_configured:
         return None
 
+    if llm_settings.entrance_pass_file:
+        base_url, api_key = validate_and_load_http_entrance_pass(llm_settings.entrance_pass_file)
+    else:
+        base_url, api_key = llm_settings.base_url, llm_settings.api_key
+
     profile = _PROFILE_MAP[llm_settings.profile]
     chat_settings = OpenAIChatSettings(
-        base_url=llm_settings.base_url,  # type: ignore[arg-type]
+        base_url=base_url,  # type: ignore[arg-type]
         model=llm_settings.model_name,
         profile=profile,
-        api_key=llm_settings.api_key,
+        api_key=api_key,
         timeout_seconds=llm_settings.timeout_seconds,
         context_window_tokens=llm_settings.context_window_tokens,
+        generation=GenerationSettings(max_completion_tokens=llm_settings.max_completion_tokens),
     )
     client = OpenAIChatClient(chat_settings)
     if count_tokens is not None:

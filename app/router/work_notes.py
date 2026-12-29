@@ -16,6 +16,8 @@ from app.schema import (
     WorkNoteResponse,
 )
 from app.service.auth import AuthenticatedEmployee, get_current_employee
+from app.service.errors import ResourceNotFoundError
+from app.service.reference import ExternalReferenceService
 from app.service.work_note import WorkNoteService
 
 router = APIRouter(prefix="/work-notes", tags=["work-notes"])
@@ -24,7 +26,16 @@ router = APIRouter(prefix="/work-notes", tags=["work-notes"])
 def _to_response(record: WorkNoteRecord) -> WorkNoteResponse:
     return WorkNoteResponse(
         note_id=record.note_id,
+        owner_employee_id=record.employee_id,
+        owner_display_name=record.owner_display_name,
+        owner_department=record.owner_department,
         category=record.category,
+        relative_path=record.relative_path,
+        title=record.title,
+        description=record.description,
+        sha256=record.sha256,
+        size_bytes=record.size_bytes,
+        line_count=record.line_count,
         content=record.content,
         tags=list(record.tags),
         visibility=record.visibility,
@@ -55,6 +66,60 @@ async def list_work_notes(
         limit=limit,
     )
     return [_to_response(r) for r in records]
+
+
+@router.get("/public", response_model=list[WorkNoteResponse])
+async def list_public_work_notes(
+    request: Request,
+    query: str | None = Query(default=None, max_length=200),
+    owner_name: str | None = Query(default=None, max_length=64),
+    owner_employee_id: str | None = Query(default=None, max_length=64),
+    category: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=30, ge=1, le=100),
+    current: AuthenticatedEmployee = Depends(get_current_employee),
+) -> list[WorkNoteResponse]:
+    """全公司公开工作笔记检索（强制注册在 /{note_id} 路由之前，仅返 visibility='shareable' 且未撤回）。"""
+    _ = current
+    service: WorkNoteService = request.app.state.work_note_service
+    records = await service.list_public_notes(
+        query=query,
+        owner_name=owner_name,
+        owner_employee_id=owner_employee_id,
+        category=category,
+        limit=limit,
+    )
+    return [_to_response(r) for r in records]
+
+
+@router.get("/{note_id}", response_model=WorkNoteResponse)
+async def get_work_note(
+    note_id: str,
+    request: Request,
+    current: AuthenticatedEmployee = Depends(get_current_employee),
+) -> WorkNoteResponse:
+    """实时鉴权读取单条工作笔记（本人未撤回 OR 同事 shareable 未撤回）；404 时懒清理旧外部引用指针。"""
+    service: WorkNoteService = request.app.state.work_note_service
+    ref_service: ExternalReferenceService = request.app.state.reference_service
+    try:
+        record = await service.get_accessible_note(current.employee_id, note_id=note_id)
+    except ResourceNotFoundError:
+        await ref_service.delete_reference_silent(
+            current.employee_id,
+            ref_type="work_note",
+            ref_id=note_id,
+        )
+        raise
+    if record.employee_id != current.employee_id:
+        try:
+            await ref_service.record_reference(
+                current.employee_id,
+                ref_type="work_note",
+                ref_id=record.note_id,
+                source="viewed",
+            )
+        except Exception:
+            pass
+    return _to_response(record)
 
 
 @router.patch("/{note_id}/visibility", response_model=WorkNoteResponse)
@@ -113,6 +178,28 @@ async def withdraw_work_note(
         current.employee_id,
         note_id=note_id,
         expected_version=payload.expected_version,
+    )
+    return WithdrawNoteResponse(
+        note_id=result.record_id,
+        withdrawn_at=result.withdrawn_at,
+        version=result.version,
+        no_change=result.no_change,
+    )
+
+
+@router.delete("/{note_id}", response_model=WithdrawNoteResponse)
+async def delete_work_note(
+    note_id: str,
+    request: Request,
+    expected_version: int | None = Query(default=None, ge=1),
+    current: AuthenticatedEmployee = Depends(get_current_employee),
+) -> WithdrawNoteResponse:
+    """删除本人工作笔记（逻辑撤回墓碑并清理磁盘文件与空子目录，重复调用幂等）。"""
+    service: WorkNoteService = request.app.state.work_note_service
+    result = await service.delete_note(
+        current.employee_id,
+        note_id=note_id,
+        expected_version=expected_version,
     )
     return WithdrawNoteResponse(
         note_id=result.record_id,

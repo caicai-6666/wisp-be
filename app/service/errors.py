@@ -61,6 +61,21 @@ class ServiceUnavailableError(ServiceError):
     default_code = "service_unavailable"
 
 
+class RateLimitError(ServiceError):
+    default_status_code = 429
+    default_code = "rate_limited"
+
+    def __init__(
+        self,
+        code: str | None = None,
+        message: str = "请求过于频繁，请稍后再试。",
+        *,
+        retry_after_seconds: int = 1,
+    ) -> None:
+        super().__init__(code, message, status_code=429)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+
 def map_repository_error(exc: Exception) -> ServiceError:
     """将仓储或底层唯一约束异常映射为脱敏业务异常，严禁透出 SQL 或原始堆栈。"""
     if isinstance(exc, ServiceError):

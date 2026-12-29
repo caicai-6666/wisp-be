@@ -1,20 +1,36 @@
 """对外 HTTP/SSE 接口 Schema 统一导出。"""
 
 from .artifact import (
-    ApproveArtifactRequest,
+    ArtifactContentResponse,
     ArtifactResponse,
     ArtifactUploadResponse,
-    WithdrawArtifactResponse,
+    DeleteArtifactResponse,
+    UpdateArtifactVisibilityRequest,
 )
-from .chat import ChatStreamRequest, TreeNodeResponse, TreeViewResponse
-from .guidance_note import DismissGuidanceNoteRequest, GuidanceNoteResponse
+from .auth import (
+    AuthLoginRequest,
+    AuthLoginResponse,
+    AuthLogoutResponse,
+    AuthProviderItemResponse,
+    AuthProvidersResponse,
+    EmployeeProfileResponse,
+    UpdateVoiceDndRequest,
+)
+from .chat import ChatStreamRequest, TreeNodeResponse, TreeViewResponse, TurnCitationResponse
+from .events import SurfaceActionRequest, SurfaceActionResponse
+from .reference import DeleteReferenceResponse, ExternalReferenceResponse
 from .relay import (
     CloseRelayRequest,
     ConfirmReplyRelayRequest,
     RelayResponse,
     ResolveRelayResponse,
 )
-from .voice import VoiceTicketResponse
+from .voice import (
+    UpdateVoiceThinkingEffortRequest,
+    UpdateVoiceThinkingEffortResponse,
+    VoiceTicketRequest,
+    VoiceTicketResponse,
+)
 from .work_note import (
     CorrectNoteRequest,
     CorrectNoteResponse,
@@ -25,23 +41,37 @@ from .work_note import (
 )
 
 __all__ = [
-    "ApproveArtifactRequest",
+    "ArtifactContentResponse",
     "ArtifactResponse",
     "ArtifactUploadResponse",
+    "AuthLoginRequest",
+    "AuthLoginResponse",
+    "AuthLogoutResponse",
+    "AuthProviderItemResponse",
+    "AuthProvidersResponse",
     "ChatStreamRequest",
     "CloseRelayRequest",
     "ConfirmReplyRelayRequest",
     "CorrectNoteRequest",
     "CorrectNoteResponse",
-    "DismissGuidanceNoteRequest",
-    "GuidanceNoteResponse",
+    "DeleteArtifactResponse",
+    "DeleteReferenceResponse",
+    "EmployeeProfileResponse",
+    "ExternalReferenceResponse",
     "RelayResponse",
     "ResolveRelayResponse",
+    "SurfaceActionRequest",
+    "SurfaceActionResponse",
     "TreeNodeResponse",
     "TreeViewResponse",
+    "TurnCitationResponse",
+    "UpdateArtifactVisibilityRequest",
     "UpdateNoteVisibilityRequest",
+    "UpdateVoiceDndRequest",
+    "UpdateVoiceThinkingEffortRequest",
+    "UpdateVoiceThinkingEffortResponse",
+    "VoiceTicketRequest",
     "VoiceTicketResponse",
-    "WithdrawArtifactResponse",
     "WithdrawNoteRequest",
     "WithdrawNoteResponse",
     "WorkNoteResponse",

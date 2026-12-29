@@ -14,6 +14,8 @@ from app.schema import (
     ResolveRelayResponse,
 )
 from app.service.auth import AuthenticatedEmployee, get_current_employee
+from app.service.errors import ResourceNotFoundError
+from app.service.reference import ExternalReferenceService
 from app.service.relay import RelayListItem, RelayService
 
 router = APIRouter(prefix="/relays", tags=["relays"])
@@ -36,6 +38,7 @@ def _to_response(item: RelayListItem, *, owner_employee_id: str) -> RelayRespons
         expected_items=list(relay.expected_items),
         reply_summary=relay.reply_summary,
         cited_note_ids=list(relay.cited_note_ids),
+        cited_artifact_ids=list(relay.cited_artifact_ids),
         owner_notified_at=relay.owner_notified_at,
         voice_reminded_at=relay.voice_reminded_at,
         version=relay.version,
@@ -63,6 +66,27 @@ async def list_relays(
     return [_to_response(item, owner_employee_id=current.employee_id) for item in items]
 
 
+@router.get("/{relay_id}", response_model=RelayResponse)
+async def get_relay(
+    relay_id: str,
+    request: Request,
+    current: AuthenticatedEmployee = Depends(get_current_employee),
+) -> RelayResponse:
+    """实时鉴权读取单条本人参与的协同记录（含 closed 态）；非参与方返回 404 并懒清理旧指针。"""
+    service: RelayService = request.app.state.relay_service
+    ref_service: ExternalReferenceService = request.app.state.reference_service
+    try:
+        item = await service.get_relay(current.employee_id, relay_id=relay_id)
+    except ResourceNotFoundError:
+        await ref_service.delete_reference_silent(
+            current.employee_id,
+            ref_type="relay",
+            ref_id=relay_id,
+        )
+        raise
+    return _to_response(item, owner_employee_id=current.employee_id)
+
+
 @router.post("/{relay_id}/confirm-reply", response_model=ResolveRelayResponse)
 async def confirm_reply_relay(
     relay_id: str,
@@ -78,6 +102,7 @@ async def confirm_reply_relay(
         action="reply_after_confirm",
         reply_summary=payload.reply_summary,
         cited_note_ids=payload.cited_note_ids,
+        cited_artifact_ids=payload.cited_artifact_ids,
         expected_version=payload.expected_version,
         restricted_relay_id=None,
     )

@@ -12,13 +12,15 @@ from fastapi.testclient import TestClient
 from presence import Turn
 from starlette.websockets import WebSocketDisconnect
 
-from app.agent.runtime import WispAgentManager
+from app.agent.wisp import WispAgentManager
 from app.config import Settings
 from app.config.app import AppSettings
+from app.config.auth import AuthSettings
 from app.config.llm import LLMSettings
 from app.config.voice import VoiceSettings
 from app.config.wisp import HyMemorySettings, WispPolicySettings
 from app.infrastructure.mysql import MySQLResource
+from app.infrastructure.redis import RedisResource
 from app.main import create_app
 from app.repository.artifact import ArtifactRepository
 from app.repository.employee import EmployeeRepository
@@ -26,7 +28,7 @@ from app.repository.guidance_note import GuidanceNoteRepository
 from app.repository.relay import RelayRepository
 from app.repository.work_note import WorkNoteRepository
 from app.service.artifact import ArtifactService
-from app.service.auth import WS_APP_SUBPROTOCOL, WS_TICKET_SUBPROTOCOL_PREFIX, issue_access_token
+from app.service.auth import RedisSessionStore, WS_APP_SUBPROTOCOL, WS_TICKET_SUBPROTOCOL_PREFIX
 from app.service.guidance_note import GuidanceNoteService
 from app.service.relay import RelayService
 from app.service.voice import WispVoiceHandler
@@ -79,6 +81,7 @@ def _make_settings(
     mysql: MySQLResource,
     tmp_path: Path,
     *,
+    redis: RedisResource | None = None,
     proactive: bool = True,
     cooldown: int = 5,
     voice_enabled: bool = True,
@@ -95,6 +98,9 @@ def _make_settings(
         if voice_enabled
         else VoiceSettings(enabled=False)
     )
+    kwargs = {}
+    if redis is not None:
+        kwargs["redis"] = redis.settings
     return Settings(
         app=AppSettings(
             data_dir=tmp_path / "data",
@@ -103,6 +109,7 @@ def _make_settings(
             access_token_expire_minutes=60,
         ),
         mysql=mysql.settings,
+        auth=AuthSettings(session_ttl_seconds=604800),
         wisp=WispPolicySettings(
             max_hops=3,
             voice_proactive_enabled=proactive,
@@ -112,22 +119,27 @@ def _make_settings(
         hy_memory=HyMemorySettings(storage_dir=tmp_path / "hm"),
         llm=LLMSettings(),
         voice=voice_cfg,
+        **kwargs,
     )
 
 
 @pytest.mark.asyncio
 async def test_voice_websocket_safe_ticket_auth_and_host_config_presence(
     isolated_mysql: MySQLResource,
+    isolated_redis: RedisResource,
     tmp_path: Path,
 ) -> None:
-    """验证 VOICE_* 宿主配置免注入启动 Presence、拒绝 URL query 传 JWT、支持一次性票据子协议且不可重放。"""
+    """验证 VOICE_* 宿主配置免注入启动 Presence、拒绝 URL query 传凭据、Redis GETDEL 一次性票据不可重放且无明文。"""
     emp_repo = EmployeeRepository(isolated_mysql)
     alice = await emp_repo.create(
         employee_id="emp-ws-a", display_name="语音测试员", auth_subject="sub-ws-a", wisp_tree_id="tree-ws-a"
     )
-    token = issue_access_token(auth_subject=alice.auth_subject, secret_key=_SECRET)
+    sessions = RedisSessionStore(isolated_redis, ttl_seconds=604800)
+    token, *_ = await sessions.create(
+        employee_id=alice.employee_id, auth_subject=alice.auth_subject, provider="web_pin"
+    )
     app = create_app(
-        settings=_make_settings(isolated_mysql, tmp_path, voice_enabled=True),
+        settings=_make_settings(isolated_mysql, tmp_path, redis=isolated_redis, voice_enabled=True),
         manage_db_lifespan=True,
         chat_provider=FakeChatProvider(),
         hy_memory_client_factory=make_fake_hy_memory_factory(FakeHyMemoryClient()),
@@ -202,7 +214,7 @@ async def test_voice_auto_proactive_scheduler_triggers_after_cooldown_and_speaki
     note_repo = WorkNoteRepository(isolated_mysql)
     relay_repo = RelayRepository(isolated_mysql, max_hops=3)
     guide_repo = GuidanceNoteRepository(isolated_mysql, max_active=5)
-    work_note_svc = WorkNoteService(note_repo)
+    work_note_svc = WorkNoteService(note_repo, data_dir=settings.app.data_dir)
     artifact_svc = ArtifactService(art_repo, data_dir=settings.app.data_dir, policy=settings.wisp)
     relay_svc = RelayService(emp_repo, relay_repo, policy=settings.wisp, artifact_service=artifact_svc)
     guidance_svc = GuidanceNoteService(guide_repo)
@@ -295,7 +307,7 @@ async def test_voice_barge_in_truncates_history_and_proactive_claims_once(
     relay_repo = RelayRepository(isolated_mysql, max_hops=3)
     guide_repo = GuidanceNoteRepository(isolated_mysql, max_active=5)
 
-    work_note_svc = WorkNoteService(note_repo)
+    work_note_svc = WorkNoteService(note_repo, data_dir=settings.app.data_dir)
     artifact_svc = ArtifactService(art_repo, data_dir=settings.app.data_dir, policy=settings.wisp)
     relay_svc = RelayService(emp_repo, relay_repo, policy=settings.wisp, artifact_service=artifact_svc)
     guidance_svc = GuidanceNoteService(guide_repo)

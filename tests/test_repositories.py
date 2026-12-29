@@ -67,7 +67,13 @@ async def test_mysql_storage_coexists_with_wisp_tables(isolated_mysql: MySQLReso
         "records",
         "spaces",
         "wisp_artifacts",
+        "wisp_chat_turn_citations",
+        "wisp_employee_pins",
         "wisp_employees",
+        "wisp_event_edges",
+        "wisp_event_items",
+        "wisp_events",
+        "wisp_external_references",
         "wisp_guidance_notes",
         "wisp_relays",
         "wisp_work_notes",
@@ -96,7 +102,7 @@ async def test_employee_and_artifact_repositories(isolated_mysql: MySQLResource)
     assert await emp_repo.search_active_colleagues(query="李华") == []
     await emp_repo.update_status(employee_id=emp_b, status="active")
 
-    # 原件默认 pending 隔离与跨人越权保护
+    # 原件默认 private 隐藏、公开检索、透明度切换与跨人越权保护
     art = await art_repo.register(
         owner_employee_id=emp_a,
         storage_uri="local://sealed/demo.pdf",
@@ -105,38 +111,51 @@ async def test_employee_and_artifact_repositories(isolated_mysql: MySQLResource)
         size_bytes=1234,
         sha256="a" * 64,
     )
-    assert art.approval_status == "pending"
+    assert art.visibility == "private"
     assert await art_repo.get_for_owner(owner_employee_id=emp_b, artifact_id=art.artifact_id) is None
+    assert await art_repo.get_accessible_for_reader(reader_employee_id=emp_b, artifact_id=art.artifact_id) is None
+    assert await art_repo.list_public(owner_employee_id=emp_a) == []
 
-    # 原件审批必须校验可信归属，跨人失败且不改变原状态
+    # 跨人切换可见性必须失败且不改变原状态
     with pytest.raises(NotFoundError):
-        await art_repo.update_approval_status(
+        await art_repo.update_visibility(
             owner_employee_id=emp_b,
             artifact_id=art.artifact_id,
-            target_status="approved",
+            visibility="shareable",
         )
-    still_pending = await art_repo.get_for_owner(owner_employee_id=emp_a, artifact_id=art.artifact_id)
-    assert still_pending is not None and still_pending.approval_status == "pending"
+    still_private = await art_repo.get_for_owner(owner_employee_id=emp_a, artifact_id=art.artifact_id)
+    assert still_private is not None and still_private.visibility == "private"
 
-    approved = await art_repo.update_approval_status(
+    shared = await art_repo.update_visibility(
         owner_employee_id=emp_a,
         artifact_id=art.artifact_id,
-        target_status="approved",
+        visibility="shareable",
     )
-    assert approved.approval_status == "approved"
-    with pytest.raises(ConflictError):
-        await art_repo.update_approval_status(
-            owner_employee_id=emp_a,
-            artifact_id=art.artifact_id,
-            target_status="rejected",
-        )
+    assert shared.visibility == "shareable"
+    assert await art_repo.get_accessible_for_reader(reader_employee_id=emp_b, artifact_id=art.artifact_id) is not None
+    assert [r.artifact_id for r in await art_repo.list_public(query="demo")] == [art.artifact_id]
+    assert [r.artifact_id for r in await art_repo.list_public(owner_name=shared.owner_display_name)] == [art.artifact_id]
+
+    reverted = await art_repo.update_visibility(
+        owner_employee_id=emp_a,
+        artifact_id=art.artifact_id,
+        visibility="private",
+    )
+    assert reverted.visibility == "private"
+    assert await art_repo.get_accessible_for_reader(reader_employee_id=emp_b, artifact_id=art.artifact_id) is None
 
     with pytest.raises(NotFoundError):
-        await art_repo.withdraw(owner_employee_id=emp_b, artifact_id=art.artifact_id)
-    w1, no_change1 = await art_repo.withdraw(owner_employee_id=emp_a, artifact_id=art.artifact_id)
-    w2, no_change2 = await art_repo.withdraw(owner_employee_id=emp_a, artifact_id=art.artifact_id)
+        await art_repo.mark_deleted(owner_employee_id=emp_b, artifact_id=art.artifact_id)
+    w1, no_change1 = await art_repo.mark_deleted(owner_employee_id=emp_a, artifact_id=art.artifact_id)
+    w2, no_change2 = await art_repo.mark_deleted(owner_employee_id=emp_a, artifact_id=art.artifact_id)
     assert not no_change1 and no_change2 and w1.withdrawn_at == w2.withdrawn_at
     assert await art_repo.get_for_owner(owner_employee_id=emp_a, artifact_id=art.artifact_id) is None
+    with pytest.raises(NotFoundError):
+        await art_repo.update_visibility(
+            owner_employee_id=emp_a,
+            artifact_id=art.artifact_id,
+            visibility="shareable",
+        )
 
 
 @pytest.mark.asyncio
@@ -151,18 +170,45 @@ async def test_work_note_idempotency_correction_withdraw_and_optimistic_lock(
         owner_employee_id=emp_a,
         idempotency_key="idem-1",
         category="process",
-        content="初始发版窗口周四晚上",
+        relative_path="ops/release.md",
+        title="发版窗口",
+        description="初始发版窗口周四晚上",
+        sha256="a" * 64,
+        size_bytes=30,
+        line_count=1,
         tags=("发版",),
     )
     r2 = await note_repo.create_idempotent(
         owner_employee_id=emp_a,
         idempotency_key="idem-1",
         category="process",
-        content="重复提交",
+        relative_path="ops/release.md",
+        title="重复提交",
+        description="重复提交",
+        sha256="b" * 64,
+        size_bytes=12,
+        line_count=1,
     )
     assert not r1.deduplicated and r2.deduplicated
     assert r1.note.note_id == r2.note.note_id
     assert r1.note.visibility == "private"
+    assert r1.note.relative_path == "ops/release.md"
+    assert r1.note.content == ""
+
+    # 同活跃路径唯一键冲突
+    with pytest.raises(ConflictError) as dup_path_exc:
+        await note_repo.create_idempotent(
+            owner_employee_id=emp_a,
+            idempotency_key="idem-dup-path",
+            category="process",
+            relative_path="ops/release.md",
+            title="重名路径",
+            description="重名路径",
+            sha256="c" * 64,
+            size_bytes=12,
+            line_count=1,
+        )
+    assert dup_path_exc.value.code == "note_path_exists"
 
     # 跨员工不可见/不可改
     assert await note_repo.get_for_owner(owner_employee_id=emp_b, note_id=r1.note.note_id) is None
@@ -190,31 +236,48 @@ async def test_work_note_idempotency_correction_withdraw_and_optimistic_lock(
             expected_version=1,
         )
 
-    # 纠偏链
-    corrected = await note_repo.correct(
+    # 活文档原地更新（保留 note_id 与 relative_path，递增 version）
+    edited = await note_repo.update_content_and_meta(
         owner_employee_id=emp_a,
-        target_note_id=r1.note.note_id,
+        note_id=r1.note.note_id,
         expected_version=2,
-        corrected_content="发版窗口改为每周四 20:00-21:00",
-        idempotency_key="idem-2",
+        description="发版窗口改为每周四 20:00-21:00",
+        sha256="d" * 64,
+        size_bytes=36,
+        line_count=2,
     )
-    assert corrected.previous_note.withdrawn_at is not None
-    assert corrected.new_note.supersedes_note_id == r1.note.note_id
+    assert edited.note_id == r1.note.note_id
+    assert edited.relative_path == "ops/release.md"
+    assert edited.version == 3
+    assert edited.description == "发版窗口改为每周四 20:00-21:00"
+    assert edited.sha256 == "d" * 64 and edited.size_bytes == 36 and edited.line_count == 2
     listed = await note_repo.list_for_owner(owner_employee_id=emp_a)
-    assert [n.note_id for n in listed] == [corrected.new_note.note_id]
+    assert [n.note_id for n in listed] == [edited.note_id]
 
-    # 撤回幂等
+    # 撤回幂等，且撤回后 active_path 为 NULL 可复用同路径重新创建
     wd1 = await note_repo.withdraw(
         owner_employee_id=emp_a,
-        note_id=corrected.new_note.note_id,
-        expected_version=1,
+        note_id=edited.note_id,
+        expected_version=3,
     )
     wd2 = await note_repo.withdraw(
         owner_employee_id=emp_a,
-        note_id=corrected.new_note.note_id,
-        expected_version=1,
+        note_id=edited.note_id,
+        expected_version=3,
     )
     assert not wd1.no_change and wd2.no_change
+    recreated = await note_repo.create_idempotent(
+        owner_employee_id=emp_a,
+        idempotency_key="idem-recreate-path",
+        category="process",
+        relative_path="ops/release.md",
+        title="重建发版窗口",
+        description="重建后可复用路径",
+        sha256="e" * 64,
+        size_bytes=24,
+        line_count=1,
+    )
+    assert not recreated.deduplicated and recreated.note.note_id != edited.note_id
 
 
 @pytest.mark.asyncio
@@ -259,23 +322,23 @@ async def test_relay_guards_cited_notes_and_concurrent_voice_claim(
     # 方案 A cited_note_ids 门禁：拦截空、私密、已撤回、他人笔记
     priv = (
         await note_repo.create_idempotent(
-            owner_employee_id=emp_b, idempotency_key="p1", category="fact", content="私密", visibility="private"
+            owner_employee_id=emp_b, idempotency_key="p1", category="fact", relative_path="relay/p1.md", title="私密", description="私密", sha256="1" * 64, size_bytes=6, line_count=1, visibility="private"
         )
     ).note
     other_share = (
         await note_repo.create_idempotent(
-            owner_employee_id=emp_a, idempotency_key="o1", category="fact", content="他人", visibility="shareable"
+            owner_employee_id=emp_a, idempotency_key="o1", category="fact", relative_path="relay/o1.md", title="他人", description="他人", sha256="2" * 64, size_bytes=6, line_count=1, visibility="shareable"
         )
     ).note
     withdrawn_share = (
         await note_repo.create_idempotent(
-            owner_employee_id=emp_b, idempotency_key="w1", category="fact", content="已撤回", visibility="shareable"
+            owner_employee_id=emp_b, idempotency_key="w1", category="fact", relative_path="relay/w1.md", title="已撤回", description="已撤回", sha256="3" * 64, size_bytes=9, line_count=1, visibility="shareable"
         )
     ).note
     await note_repo.withdraw(owner_employee_id=emp_b, note_id=withdrawn_share.note_id, expected_version=1)
     valid_share = (
         await note_repo.create_idempotent(
-            owner_employee_id=emp_b, idempotency_key="v1", category="process", content="有效共享", visibility="shareable"
+            owner_employee_id=emp_b, idempotency_key="v1", category="process", relative_path="relay/v1.md", title="有效共享", description="有效共享", sha256="4" * 64, size_bytes=12, line_count=1, visibility="shareable"
         )
     ).note
 
@@ -390,7 +453,7 @@ async def test_relay_guards_cited_notes_and_concurrent_voice_claim(
 
     third_party_note = (
         await note_repo.create_idempotent(
-            owner_employee_id=emp_c, idempotency_key="c1", category="fact", content="第三人笔记", visibility="shareable"
+            owner_employee_id=emp_c, idempotency_key="c1", category="fact", relative_path="relay/c1.md", title="第三人笔记", description="第三人笔记", sha256="5" * 64, size_bytes=15, line_count=1, visibility="shareable"
         )
     ).note
     for bad_confirm_ids in ([third_party_note.note_id], [new_uuid_v4()]):
@@ -444,12 +507,12 @@ async def test_guidance_note_limit_expiry_and_optimistic_lock(isolated_mysql: My
     with pytest.raises(NotFoundError):
         await g_repo.mark_consumed(owner_employee_id=emp_b, guidance_id=g1.guidance_id, expected_version=1)
     consumed = await g_repo.mark_consumed(owner_employee_id=emp_a, guidance_id=g1.guidance_id, expected_version=1)
-    assert consumed.status == "consumed" and consumed.consumed_at is not None and consumed.version == 2
+    assert consumed.status == "done" and consumed.consumed_at is not None and consumed.version == 2
     with pytest.raises(PolicyViolationError):
         await g_repo.mark_dismissed(owner_employee_id=emp_a, guidance_id=g1.guidance_id, expected_version=2)
 
     dismissed = await g_repo.mark_dismissed(owner_employee_id=emp_a, guidance_id=g2.guidance_id, expected_version=1)
-    assert dismissed.status == "dismissed" and dismissed.consumed_at is None
+    assert dismissed.status == "failed" and dismissed.consumed_at is not None
     assert await g_repo.list_active_for_owner(owner_employee_id=emp_a) == []
 
 

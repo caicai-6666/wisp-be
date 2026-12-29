@@ -14,14 +14,16 @@ from agent_core import schema_sql
 
 from app.config import PROJECT_ROOT, load_raw_env
 from app.config.database import MySQLSettings
+from app.config.redis import RedisSettings
 from app.infrastructure.mysql import MySQLResource
+from app.infrastructure.redis import RedisResource
 
 
 def _load_wisp_ddl_statements() -> list[str]:
     schema_md = PROJECT_ROOT / "description" / "architecture" / "data" / "wisp-mysql-schema.md"
     text = schema_md.read_text(encoding="utf-8")
     blocks = re.findall(r"```sql\n(.*?)```", text, re.S)
-    assert len(blocks) == 5, f"预期 5 个建表 DDL，实际 {len(blocks)}"
+    assert len(blocks) == 11, f"预期 11 个建表 DDL，实际 {len(blocks)}"
     return [b.strip().rstrip(";") for b in blocks]
 
 
@@ -96,3 +98,41 @@ async def isolated_mysql() -> AsyncIterator[MySQLResource]:
             if db_created:
                 await cur.execute(f"DROP DATABASE IF EXISTS `{temp_db}`")
         admin_conn.close()
+
+
+@pytest_asyncio.fixture
+async def isolated_redis() -> AsyncIterator[RedisResource]:
+    """使用唯一 wisp_test_<hex> 键前缀隔离测试，结束后精准扫描删除该前缀全部键。"""
+    raw = load_raw_env()
+    host = raw.get("REDIS_HOST") or "127.0.0.1"
+    port = int(raw.get("REDIS_PORT") or 10379)
+    db = int(raw.get("REDIS_DB") or 0)
+    password = raw.get("REDIS_PASSWORD") or ""
+    assert password, "本机 .env 缺少 REDIS_PASSWORD"
+
+    prefix = f"wisp_test_{uuid.uuid4().hex[:12]}"
+    settings = RedisSettings(
+        host=host,
+        port=port,
+        db=db,
+        password=password,
+        key_prefix=prefix,
+        connect_timeout_seconds=5,
+        socket_timeout_seconds=5,
+    )
+    resource = RedisResource(settings)
+    await resource.start()
+    try:
+        yield resource
+    finally:
+        client = resource.client
+        if client is not None:
+            batch: list[str] = []
+            async for key in client.scan_iter(match=f"{prefix}:*", count=200):
+                batch.append(key)
+                if len(batch) >= 200:
+                    await client.delete(*batch)
+                    batch.clear()
+            if batch:
+                await client.delete(*batch)
+        await resource.close()

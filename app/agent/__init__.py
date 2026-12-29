@@ -1,20 +1,26 @@
-"""前台运行时装配模块统一导出。"""
+"""跨 Agent 共享装配层统一导出（采用延迟导入以兼容 Temporal 确定性工作流沙箱）。"""
 
-from .hy_memory import build_hy_memory_engine
-from .models import build_agent_models
-from .prompts import (
-    FROZEN_AVATAR_ROLE_PROMPT,
-    RESTRICTED_RELAY_EVAL_ROLE_PROMPT,
-    WISP_ROLE_PROMPT,
-)
-from .runtime import DEFAULT_INBOX_POLICY, WispAgentManager
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .hy_memory import build_hy_memory_engine
+    from .models import build_agent_models
 
 __all__ = [
-    "DEFAULT_INBOX_POLICY",
-    "FROZEN_AVATAR_ROLE_PROMPT",
-    "RESTRICTED_RELAY_EVAL_ROLE_PROMPT",
-    "WISP_ROLE_PROMPT",
-    "WispAgentManager",
     "build_agent_models",
     "build_hy_memory_engine",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "build_hy_memory_engine":
+        from .hy_memory import build_hy_memory_engine
+
+        return build_hy_memory_engine
+    if name == "build_agent_models":
+        from .models import build_agent_models
+
+        return build_agent_models
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

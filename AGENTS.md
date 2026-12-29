@@ -24,7 +24,7 @@
 
 ## 技术栈与分层约束
 
-运行环境与依赖由 `Dockerfile`、`<依赖清单文件，如 requirements.txt / pyproject.toml>` 及 `.env.example` 定义。应用源码位于 `app/`，采用单向依赖分层：
+运行环境与依赖由 `Dockerfile`、`pyproject.toml` 及 `.env.example` 定义。应用源码位于 `app/`，采用单向依赖分层：
 
 | 目录 | 核心职责 |
 | --- | --- |
@@ -34,7 +34,8 @@
 | `app/model` | 领域实体、值对象、持久化结构与状态含义定义 |
 | `app/repository` | 持久化读写、唯一约束、并发控制；查询必须按主体与可见范围过滤 |
 | `app/infrastructure` | 数据库连接、缓存、消息队列、对象存储与外部系统客户端适配（含超时与回执） |
-| `app/agent`、`app/tool` | 模型工作流编排、工具注册与反馈渲染；复用 `service` 的授权与校验 |
+| `app/agent` | 跨 Agent 共享的模型与记忆装配位于顶层；各具体 Agent 按独立子包（如 `app/agent/wisp/`、`app/agent/employee_finder/`、`app/agent/relay_miner/`）组织，内聚提示词、运行时编排与专属 `tool/`（Temporal Workflow 仅依赖纯标准库契约模块）；复用 `service` 的授权与校验 |
+| `app/tool` | 跨 Agent 通用的工具基础能力（Schema 补全与递归审计、错误映射、反馈渲染辅助、围栏转义、框架内置工具增强）及业务无关通用工具 |
 
 **依赖方向约束：** 依赖严格由 `router` 指向 `service`，再由 `service` 调用 `repository` 和 `infrastructure`。数据访问与外部适配层不得反向依赖路由层。
 
@@ -49,7 +50,7 @@
 5. **配置同步环境文件**：新增或修改任何环境配置时，必须第一时间同步项目根目录的 `.env` 与 `.env.example`；真实密钥只写入 `.env`，`.env.example` 保持空值或安全默认值。
 6. **验证与改动汇报**：交付前使用隔离数据验证正常路径、越权与边界输入、重复提交与并发、中断重启恢复及依赖超时对账（核对标准见 [验收记录样板](description/standard/acceptance.md)）。任务完成回复必须列出新增、修改或删除的文件路径、具体位置、目的及验证命令与结果。
 7. **提示词遵循统一规范**：新增或修改模型提示词时，必须遵循 [提示词工程规范](description/standard/prompt-engineering.md)，明确任务目标、输入输出、业务规则、失败边界和示例；严禁将运行 ID、内部节点编号、工作流拓扑、缓存或调度元信息注入模型上下文。
-8. **工具参数必须精确描述**：模型可见工具的每个 JSON Schema 字段（包括嵌套对象属性和动态字典属性）都必须在真实发送给模型的 Schema 上具备非空、准确的 `description`，遵循 [提示词工程规范](description/standard/prompt-engineering.md#3-工具参数描述)。
+8. **工具参数与描述遵循单一来源及模型视角规范**：自定义工具的总体描述必须写在对应 Pydantic 参数类的 docstring 中，并通过 `tool_description_from_model` 注入 `RegisteredTool.description`（严禁硬编码散落）；文案统一采用“当你需要……时，使用这个工具。”开头、说明单次调用行为与返回值、后续衔接/翻页/收口及必要失败边界；严禁向工具总体描述或字段描述泄漏内部阶段代号、变量名、方案编号或服务端实现细节；每个 JSON Schema 字段（含嵌套对象、动态字典 `additionalProperties` 及 `list[...]` 数组元素）必须在 Pydantic 模型自身具备非空、准确的 `description`（`enrich_registered_tool` 仅用于包装无法改源码的上游内置工具），详见 [提示词工程规范](description/standard/prompt-engineering.md#3-工具参数描述)。
 9. **多轮上下文保持清洁**：具有多轮工具交互、工作区或错误恢复的 Agent 节点，必须遵循 [多轮 Agent 上下文与记忆管理规范](description/standard/agent-context-management.md)。错误调用与纠错反馈仅在连续纠错期间进入模型上下文，动作校验并提交成功后必须清除整段失败轨迹，同时完整保留私有审计。
 10. **工具反馈独立渲染**：模型工具反馈遵循 [工具反馈渲染规范](description/standard/tool-feedback.md)，程序消费的结构化结果与模型可读正文分离；成功、空结果、无变化和可纠正失败均须通过独立渲染钩子生成可读正文。
 

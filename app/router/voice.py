@@ -1,17 +1,28 @@
-"""presence WebSocket 语音桥接与浏览器安全一次性票据路由。"""
+"""presence WebSocket 语音桥接、浏览器安全一次性票据与无状态思考强度调节路由。"""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, WebSocket
+from fastapi import APIRouter, Body, Depends, Request, WebSocket
 from presence import FastAPIWebSocketAdapter
 
-from app.agent.runtime import WispAgentManager
+from app.agent.wisp import WispAgentManager
+from app.model import (
+    DEFAULT_THINKING_EFFORT,
+    ThinkingEffortLevel,
+    VALID_THINKING_EFFORTS,
+)
 from app.repository.employee import EmployeeRepository
-from app.schema import VoiceTicketResponse
+from app.schema import (
+    UpdateVoiceThinkingEffortRequest,
+    UpdateVoiceThinkingEffortResponse,
+    VoiceTicketRequest,
+    VoiceTicketResponse,
+)
 from app.service.auth import (
     AuthService,
     AuthenticatedEmployee,
@@ -50,11 +61,15 @@ class _SessionObservingWebSocketAdapter(FastAPIWebSocketAdapter):
 @router.post("/ticket", response_model=VoiceTicketResponse)
 async def issue_voice_ws_ticket(
     request: Request,
+    payload: VoiceTicketRequest | None = Body(default=None),
     current: AuthenticatedEmployee = Depends(get_current_employee),
 ) -> VoiceTicketResponse:
-    """为浏览器客户端签发一次性短时 WS 票据，避免在 URL query 中传递长期 JWT。"""
+    """为浏览器客户端签发一次性短时 WS 票据（兼容空 body，默认 thinking_effort=none）。"""
     auth_service: AuthService = request.app.state.auth_service
-    ticket, ttl_seconds = auth_service.issue_ws_ticket(current)
+    effort: ThinkingEffortLevel = (
+        payload.thinking_effort if payload is not None else DEFAULT_THINKING_EFFORT
+    )
+    ticket, ttl_seconds = await auth_service.issue_ws_ticket(current, thinking_effort=effort)
     prefix = request.app.state.settings.app.path_prefix
     return VoiceTicketResponse(
         ticket=ticket,
@@ -64,18 +79,57 @@ async def issue_voice_ws_ticket(
     )
 
 
+@router.patch("/thinking-effort", response_model=UpdateVoiceThinkingEffortResponse)
+async def update_voice_thinking_effort(
+    payload: UpdateVoiceThinkingEffortRequest,
+    request: Request,
+    current: AuthenticatedEmployee = Depends(get_current_employee),
+) -> UpdateVoiceThinkingEffortResponse:
+    """纯内存实时更新当前员工活跃语音会话的思考强度档位（零落库、无活跃会话时幂等返回 false）。"""
+    voice_registry: VoiceBridgeRegistry = request.app.state.voice_registry
+    updated = voice_registry.update_thinking_effort(current.employee_id, payload.thinking_effort)
+    return UpdateVoiceThinkingEffortResponse(
+        thinking_effort=payload.thinking_effort,
+        active_session_updated=updated,
+    )
+
+
 @router.websocket("/ws")
 async def voice_websocket(websocket: WebSocket) -> None:
-    """挂载 presence WebSocket 语音会话（支持 Bearer 头或 Sec-WebSocket-Protocol 一次性票据）。"""
+    """挂载 presence WebSocket 语音会话（支持 Bearer 头 + query 档位，或票据子协议且以票据档位为准）。"""
     auth_service: AuthService = websocket.app.state.auth_service
     try:
-        current, accepted_subprotocol = await auth_service.authenticate_websocket(websocket)
-    except AuthenticationError:
+        current, accepted_subprotocol, ticket_thinking_effort = await auth_service.authenticate_websocket(websocket)
+    except AuthenticationError as exc:
+        if exc.code == "ws_ticket_session_inactive":
+            raw_proto = websocket.headers.get("sec-websocket-protocol") or ""
+            offered = [part.strip() for part in raw_proto.split(",") if part.strip()]
+            # 仅回显应用协议名 wisp.v1，绝不回显 wisp-ticket.*。
+            if WS_APP_SUBPROTOCOL in offered:
+                await websocket.accept(subprotocol=WS_APP_SUBPROTOCOL)
+            else:
+                await websocket.accept()
+            await websocket.close(code=4401, reason="unauthorized")
+            return
         await websocket.close(code=4401, reason="unauthorized")
         return
     except AuthorizationError:
         await websocket.close(code=4403, reason="forbidden")
         return
+
+    if ticket_thinking_effort is not None:
+        effective_effort: ThinkingEffortLevel = ticket_thinking_effort
+    else:
+        raw_effort = (websocket.query_params.get("thinking_effort") or "").strip()
+        if not raw_effort:
+            effective_effort = DEFAULT_THINKING_EFFORT
+        elif raw_effort in VALID_THINKING_EFFORTS:
+            effective_effort = raw_effort  # type: ignore[assignment]
+        else:
+            # 鉴权已通过后先 accept 再发送应用层 close(4400)，避免真实 Uvicorn 将未接受连接转成 HTTP 403。
+            await websocket.accept()
+            await websocket.close(code=4400, reason="invalid_thinking_effort")
+            return
 
     voice_registry: VoiceBridgeRegistry = websocket.app.state.voice_registry
     presence_runtime = voice_registry.presence_runtime
@@ -100,12 +154,23 @@ async def voice_websocket(websocket: WebSocket) -> None:
             voice_registry.bind_session(employee.employee_id, session, handler)
 
     def _on_welcome(ticket: str) -> None:
-        if handler is None:
+        if (
+            handler is None
+            or handler.is_closed
+            or handler.is_evicted
+            or not voice_registry.is_current(employee.employee_id, handler)
+        ):
             return
         sessions = getattr(presence_runtime, "_sessions", None)
         session = sessions.get(ticket) if isinstance(sessions, dict) else None
         if session is not None:
             handler.attach_session(session)
+
+    if accepted_subprotocol is not None:
+        # 仅回显应用协议名 wisp.v1，绝不将票据回显给客户端。
+        await websocket.accept(subprotocol=accepted_subprotocol)
+    else:
+        await websocket.accept()
 
     handler = WispVoiceHandler(
         employee=employee,
@@ -113,16 +178,36 @@ async def voice_websocket(websocket: WebSocket) -> None:
         employee_repo=employee_repo,
         relay_service=relay_service,
         policy=settings.wisp,
+        thinking_effort=effective_effort,
         on_active_session=_on_active_session,
+        client_event_hub=getattr(websocket.app.state, "client_event_hub", None),
     )
-    voice_registry.register(employee.employee_id, handler)
-
-    if accepted_subprotocol is not None:
-        # 仅回显应用协议名 wisp.v1，绝不将票据回显给客户端。
-        await websocket.accept(subprotocol=accepted_subprotocol)
-
     transport = _SessionObservingWebSocketAdapter(websocket, on_welcome=_on_welcome)
+
+    async def _check_active() -> bool:
+        if current.session_hash and hasattr(auth_service, "is_session_hash_active"):
+            return bool(
+                await auth_service.is_session_hash_active(
+                    employee_id=employee.employee_id,
+                    session_hash=current.session_hash,
+                )
+            )
+        return True
+
     try:
+        activated = await voice_registry.activate_connection(
+            employee.employee_id,
+            handler,
+            websocket=websocket,
+            session_hash=current.session_hash,
+            transport=transport,
+            is_session_active=_check_active,
+        )
+        if not activated or not voice_registry.is_current(employee.employee_id, handler):
+            handler.mark_evicted()
+            with suppress(Exception):
+                await transport.close(code=4409, reason="session_replaced")
+            return
         await presence_runtime.serve(transport, handler=handler)
     finally:
         await handler.stop_proactive_watcher()

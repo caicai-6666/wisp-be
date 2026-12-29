@@ -10,8 +10,17 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class WorkNoteResponse(BaseModel):
     note_id: str
+    owner_employee_id: str
+    owner_display_name: str
+    owner_department: str
     category: str
-    content: str
+    relative_path: str
+    title: str
+    description: str
+    sha256: str
+    size_bytes: int
+    line_count: int
+    content: str = ""
     tags: list[str]
     visibility: Literal["private", "shareable"]
     supersedes_note_id: str | None = None

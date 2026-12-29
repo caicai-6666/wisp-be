@@ -31,14 +31,14 @@
 
 ### 1.4 通用组件复用方向
 
-- **`agent-core`（已确认唯一底层运行时）**：必须以标准 Python 包依赖方式直接接入 **`agent-core[mysql,hy-memory]`**（`pyproject.toml` 包名 `agent-core`，导入模块 `agent_core`；支持从 GitHub `origin/main` 或本地 editable / wheel 安装，**严禁复制粘贴源码**），强制使用 **`agent_core.AgentRuntime` + `agent_core.InboxPolicy` + `agent_core.RegisteredTool`** 作为前台个人 Wisp 唯一底层运行时，**严禁自研工具循环、会话状态机或信箱调度器**。
-  - 持久化复用 `MySQLStorage`（`schema_sql("mysql")` 创建 5 张框架表，与首版 5 张 `wisp_*` 业务表同库分前缀共存，共 10 张表）；
+- **`agent-core`（已确认唯一底层运行时）**：必须以标准 Python 包依赖方式直接接入 **`agent-core[mysql,hy-memory,pdf]@bf7b6e25b5a077588337bac92123ad2eae344a75`**（`pyproject.toml` 包名 `agent-core`，导入模块 `agent_core`；补齐 `pymupdf`/`Pillow` 视觉阅读依赖以支撑原生 `PDFViewer`，锁定提交不漂移上游 HEAD，**严禁复制粘贴源码**），强制使用 **`agent_core.AgentRuntime` + `agent_core.InboxPolicy` + `agent_core.RegisteredTool`** 作为前台个人 Wisp 唯一底层运行时，**严禁自研工具循环、会话状态机或信箱调度器**。
+  - 持久化复用 `MySQLStorage`（`schema_sql("mysql")` 创建 5 张框架表，与现已演进的 11 张 `wisp_*` 业务表同库分前缀共存，共 16 张表）；
   - 长期记忆复用 `agent_core.hy_memory` **`preset='full'`**（8 工具 + `allow_current_turn_archive=True` + 轮后 `on_turn_complete(run_evolve=True)`，按 `user_id=employee_id, workspace_id="wisp", agent_id="wisp"` 隔离）；**强制关闭**内置 `search_memory`、`view_memory_query` 与 `auto_index_memory=False`，且 `Models.embedding=None` 规避互斥 `ValueError`。
 - **`presence`（Library-First 方向）**：按需复用实时语音与互动桥接能力（含 `VoiceHandler`、`MessageWriter` 与打断实听字数回执；具体集成契约与版本策略待后续架构设计任务确认）。
 
 ### 1.5 AI / Agent 能力边界（占位）
 
-- 本服务启用大模型推理、提示词编排、工具调用与多轮 Agent 工作流能力；其中**阶段一前台个人 Wisp 的 3 组 8 个 Wisp 业务工具清单已确认**（尚未落位 `app/tool/` 代码；附件闭环采用前端上传 + 宿主自动登记/隔离 + `AttachmentReference` + `inspect_artifact`），统一通过 **`agent_core.RegisteredTool`** 配合 **`ToolRegistry`** 与 **`FeedbackOnlyHook`** 注册以实现结构化结果与模型可读正文分离（详见 [前台个人 Wisp 系统架构与协同契约](architecture/system/wisp-agent-architecture.md) 与 [上下文、交互与工具精确契约](architecture/system/wisp-context-and-interaction.md)）。**本体论写入与治理工具延后**，定稿后直接按 `RegisteredTool` 插件式注入。
+- 本服务启用大模型推理、提示词编排、工具调用与多轮 Agent 工作流能力；其中**阶段一前台个人 Wisp 的 3 组 16 个 Wisp 业务工具清单已确认**（组一 **10 个** = 6 个个人 Markdown 笔记工具 `list_work_notes` / `read_work_note` / `create_work_note` / `edit_work_note` / `manage_work_note` / `search_work_notes` + 4 个原件工具 `list_public_artifacts` / `inspect_artifact` / `manage_my_artifact` / **`view_artifact_pdf`**，组二 5 个，组三 1 个 `recall_my_context`；主视图默认 **29 静态 + 1 动态 `read_inbox_messages` = 30 函数**；当 `WISP_MCP_CONCH_ENABLED=true` 时仅在前台个人 Wisp 额外挂载匠擎工坊 Forge 双工具 **`artisan_conch`** + 静默 **`report_user_need`**，变为 **31 静态 + 1 动态 = 32 函数**；方案 A 受限评估保持 **3 定制 + `finish_task` = 4**、后台冻结分身保持 **7/11** 与矿工只读 **6/10**，严格不装配 `view_artifact_pdf`、`artisan_conch`、`report_user_need`，详见 [匠擎工坊 Forge / MCP 网关（`artisan_conch` 与静默 `report_user_need`）接入底座](capability/infrastructure/mcp-conch-integration.md)），个人工作笔记正文单一事实来源迁至 `DATA_DIR/work_notes/<employee_id>/<relative_path>`（MySQL `wisp_work_notes` 保留 20 列轻索引，受 `WISP_WORK_NOTE_MAX_BYTES=524288`、`WISP_WORK_NOTE_READ_MAX_LINES=200`、`WISP_WORK_NOTE_MAX_FILES_PER_EMPLOYEE=500` 约束）；原件采用双轨存储——原始文件恒存 `DATA_DIR/artifacts/<employee_id>/<artifact_id>.<orig_ext>`（默认 `private` 隐藏、本人切换 `shareable` 公开，`GET /artifacts/{id}/download` 与 `show_artifact` **100% 恒发原件**），开启自动转换时经 `artisan_conch`（`caller_app="wisp-ingest"`）转换标准可读 PDF 惰性落盘 `DATA_DIR/artifacts_rendered/<employee_id>/<artifact_id>.pdf` 供 `view_artifact_pdf`（`agent-core` `PDFViewer`）逐页视觉查看，`delete_artifact` 同步级联删除双轨文件；双层候选集员工检索子 Agent 位于 `app/agent/employee_finder/`，跨 Agent 通用工具基础能力位于 `app/tool/`；统一通过 **`agent_core.RegisteredTool`** 配合 **`ToolRegistry`** 与 **`FeedbackOnlyHook`** 注册以实现结构化结果与模型可读正文分离（详见 [前台个人 Wisp 系统架构与协同契约](architecture/system/wisp-agent-architecture.md) 与 [上下文、交互与工具精确契约](architecture/system/wisp-context-and-interaction.md)）。Wisp 聚焦前台员工服务与组织协作脉络，通用原子能力供给与脱敏业务需求归集交由匠擎工坊 Forge 承担（`report_user_need` 静默上报，绝不阻断对话或向用户透传）。**本体论写入与治理工具延后**，定稿后直接按 `RegisteredTool` 插件式注入。
 - 具体 LLM 与 `hy-memory` Embedding 模型选型、上下文预算、提示词模板细则及后置阶段后台能力仍待后续设计任务确认。
 - AI / Agent 输出一律视为候选提炼或辅助建议，未经证据溯源与源头确权/人类审批不得直接晋升权威本体，不得越权执行发布、放行或人事决策，也不得做出虚假承诺。
 
@@ -46,7 +46,7 @@
 
 - 阶段一已确认采用**单公司独立部署**形态（无 `wisp_tenants` 与阶段一冗余 `tenant_id`，唯一业务隔离键为服务端可信注入的 `owner_employee_id`），优先落地每位员工唯一常驻的**前台个人 Wisp**。
 - 采用**三层记忆/台账（选法 A）**（`workspace_*` + `agent_core.hy_memory` `preset='full'` + MySQL `wisp_work_notes`）并严守「落账不替代 + 协同不读脑」两条铁律；跨同事协同采用**方案 A（保守透明）**且直答强校验 `cited_note_ids`；语音支持合适时机轻声开口提醒（`voice_reminded_at` 单次去重）。
-- 平面 2 已确认 **`MySQL 8.4 LTS`**（首版 5 张 `wisp_*` 业务表含 `wisp_guidance_notes`，与 `agent-core` 5 张框架表共库，见 [wisp-mysql-schema.md](architecture/data/wisp-mysql-schema.md)）；前台个人 Wisp **零 Neo4j 图数据库耦合**，后台本体建图多 Agent 延后推进，本阶段暂不设计或实现其内部逻辑。
+- 平面 2 已确认 **`MySQL 8.4 LTS`**（现已演进为 11 张 `wisp_*` 业务表含 `wisp_guidance_notes`、20 列轻索引表 `wisp_work_notes` 及新增 10 个渲染元数据列的 `wisp_artifacts`，与 `agent-core` 5 张框架表共库合计 16 张表，迁移 `009` 与 `010-artifact-rendered-pdf.sql` 均暂未在实机业务库 `wisp` 自动执行，见 [wisp-mysql-schema.md](architecture/data/wisp-mysql-schema.md)）；前台个人 Wisp **零 Neo4j 图数据库耦合**，后台本体建图多 Agent 延后推进，本阶段暂不设计或实现其内部逻辑。
 
 ---
 
@@ -56,7 +56,7 @@
 | --- | --- | --- |
 | `灵犀（Wisp）后端服务`（本服务） | 承载企业运转本体论的采集接入、证据链管理、确权晋升、缺口感知、合规隔离与下游投影治理，维护权威状态与全链路审计记录 | 仅暴露 `description/api/` 约定的接口；严格执行租户绝对隔离（阶段一通过单公司独立部署实例隔离，实例内强制 `owner_employee_id` 隔离；未来多租户拓展时叠加租户键）与角色分级可见；不越权读取外部私有库 |
 | `<上游调用方/客户端>` | 承载自然对话访谈、资料与数据投喂、组织元数据同步、确权审批及多角色视图消费等多通道入口 | 传递可信会话凭据；客户端传入的操作者身份字段不得直接用于授权判定 |
-| `<外部依赖系统与通用复用组件>` | 提供模型推理与向量服务、统一身份认证、持久化存储，以及计划以 Library-First 方式复用的通用 `agent-core` 与 `presence` 能力 | 敏感资料先隔离经人审批再入本体；跨系统调用须明确超时、幂等、重试与失败对账语义 |
+| `<外部依赖系统与通用复用组件>` | 提供模型推理与向量服务、统一身份认证、持久化存储，以及计划以 Library-First 方式复用的通用 `agent-core` 与 `presence` 能力 | 敏感或隐藏资料先隔离保护，经本人公开或确认后再共享/入本体；跨系统调用须明确超时、幂等、重试与失败对账语义 |
 
 ---
 
@@ -94,10 +94,13 @@ flowchart LR
 | 浏览全库文档目录与专题索引 | [项目文档导航](readme.md) |
 | 编写、命名或审查描述文档 | [文档撰写风格手册](documentation.md) |
 | 查看外部接口契约与接入方式 | [API 接口总览](api/readme.md) |
-| 了解前台个人 Wisp 架构、3 组 8 工具与方案 A 协同协议 | [前台个人 Wisp 系统架构与协同契约](architecture/system/wisp-agent-architecture.md) |
-| 了解前台上下文 5 层装配、三层记忆（选法 A）、工具契约与语音提醒 | [前台个人 Wisp 上下文、交互与工具精确契约](architecture/system/wisp-context-and-interaction.md) |
-| 查看首版 5 张 MySQL 业务表、状态机与 `cited_note_ids` 门禁 | [前台个人 Wisp MySQL 8.4 五表数据契约](architecture/data/wisp-mysql-schema.md) |
+| 了解前台个人 Wisp 架构、3 组 16 工具（默认 29 静态 + 1 动态 = 30 函数，开启 Forge 双工具时 31 静态 + 1 动态 = 32 函数）与方案 A 协同协议 | [前台个人 Wisp 系统架构与协同契约](architecture/system/wisp-agent-architecture.md) |
+| 了解前台上下文 5 层装配、三层记忆（选法 A）、双轨原件视觉阅读、工具契约与语音提醒 | [前台个人 Wisp 上下文、交互与工具精确契约](architecture/system/wisp-context-and-interaction.md) |
+| 查看 11 张 MySQL 业务表（共 16 表，含 `wisp_work_notes` 轻索引与 `wisp_artifacts` 10 个渲染元数据列）、状态机与 `cited_note_ids` 门禁 | [前台个人 Wisp MySQL 8.4 十一表数据契约](architecture/data/wisp-mysql-schema.md) |
 | 了解企业本体论三平面存储、Neo4j 原语与索引契约 | [企业本体论存储架构与数据契约](architecture/data/ontology-storage.md) |
+| 了解后台跨员工交互事件链挖掘、Temporal 4 检查点与 Stage 2 脱敏约束 | [后台跨员工交互事件链挖掘 Agent 架构](architecture/system/relay-miner-architecture.md) |
+| 了解 Temporal 配置、默认关闭零依赖边界与离线回放前提 | [Temporal 持久化工作流接入底座](capability/infrastructure/temporal-integration.md) |
+| 了解匠擎工坊 Forge / MCP 网关双入口（`artisan_conch` + 静默 `report_user_need`）、10 项非密钥配置、上传自动转标准 PDF、敏感阻断与六态/四态降级契约 | [匠擎工坊 Forge / MCP 网关（`artisan_conch` 与静默 `report_user_need`）接入底座](capability/infrastructure/mcp-conch-integration.md) |
 | 查看功能上线六维验收标准 | [通用验收清单](standard/acceptance.md) |
 | 设计与分析技术验证实验 | [实验验证规范](standard/experiment.md) |
 | 新增或修改模型提示词与工具参数 | [提示词工程规范](standard/prompt-engineering.md) |
@@ -114,8 +117,8 @@ flowchart LR
 | --- | --- | --- |
 | 企业运转本体论的核心实体建模、权威数据归属与保留/撤回周期 | 核心图数据库已确认选型为 **`Neo4j 5.26 Community（LTS）`**，三原语基线契约见 [ontology-storage.md](architecture/data/ontology-storage.md)（当前阶段本体论建设延后）；业务保留/撤回周期仍待业务负责人确认 | 待指定 |
 | 上下游系统清单、部署形态与认证/分级权限契约 | **阶段一部署形态已确认：单公司独立部署**（无 `wisp_tenants` 与冗余 `tenant_id`，唯一业务隔离键为 `owner_employee_id`）；上下游清单与认证/分级权限契约（以及未来多租户拓展）待业务负责人确认 | 待指定 |
-| 服务端口、API 前缀、前端子路径、`<依赖清单文件，如 requirements.txt / pyproject.toml>`、关系型治理库引擎（分项 `MYSQL_*`）与对象存储实现 | **已确认**：开发宿主机端口 `10000`（be）/ `10080`（fe）/ `10306`（mysql）/ `10474`（neo4j HTTP）/ `10687`（neo4j Bolt）；统一路径前缀（无 `/dev` 前缀）前端 `/artisan-engine/wisp/`、后端 `APP_PATH_PREFIX=/artisan-engine/wisp/api`（探针保留根 `/health` 与 `/healthz`）；平面 2 关系库引擎已确认 **`MySQL 8.4 LTS`**（分项 `MYSQL_*`，开发 `127.0.0.1:10306` / 部署 `mysql:3306`，首版 5 张 `wisp_*` 业务表见 [wisp-mysql-schema.md](architecture/data/wisp-mysql-schema.md)）；核心图数据库已确认 **`Neo4j 5.26 Community（LTS）`**；依赖清单与对象存储实现仍待架构/运维确认 | 待指定 |
+| 服务端口、API 前缀、前端子路径、`pyproject.toml` 依赖清单、关系型治理库引擎（分项 `MYSQL_*`）与对象存储实现 | **已确认**：开发宿主机端口 `10000`（be，容器内 `8000`）/ `10080`（fe）/ `10306`（mysql）/ `10379`（redis）/ `10474`（neo4j HTTP）/ `10687`（neo4j Bolt）/ `10723`（temporal gRPC）/ `10823`（temporal UI）；统一路径前缀（无 `/dev` 前缀）前端 `/artisan-engine/wisp/`、后端 `APP_PATH_PREFIX=/artisan-engine/wisp/api`（探针保留根 `/health` 与 `/healthz`）；依赖清单已确认使用 `pyproject.toml`；平面 2 关系库引擎已确认 **`MySQL 8.4 LTS`**（分项 `MYSQL_*`，开发 `127.0.0.1:10306` / 部署 `mysql:3306`，已演进为 11 张 `wisp_*` 业务表与 `agent-core` 5 张框架表共库合计 16 张表，见 [wisp-mysql-schema.md](architecture/data/wisp-mysql-schema.md)）；核心图数据库已确认 **`Neo4j 5.26 Community（LTS）`**；外部对象存储实现仍待架构/运维确认 | 待指定 |
 | 模型服务选型（前台 LLM、`hy-memory` LLM / Embedding 模型及向量维度）、上下文预算与失败降级策略 | 待架构/模型负责人确认（启用 `hy-memory` 时 `agent-core` 内置 `Models.embedding=None`） | 待指定 |
 | 外部依赖与模型服务的凭据需求、注入与轮换策略（如 `AUTH_SECRET_KEY`、`NEO4J_PASSWORD`、`HY_MEMORY_LLM_API_KEY`、`HY_MEMORY_EMBEDDING_API_KEY`、`EXTERNAL_SERVICE_API_KEY`、`LLM_API_KEY` 等 `<外部凭据>`，`.env.example` 保持密钥留空） | 待安全/运维确认 | 待指定 |
-| `agent-core` 与 `presence` 的 Library-First 集成方式、边界与版本策略 | **`agent-core` 已确认**：以标准 Python 包依赖接入 **`agent-core[mysql,hy-memory]`**（GitHub `origin/main` 或本地 editable / wheel，禁拷贝源码），强制使用 `agent_core.AgentRuntime` + `agent_core.InboxPolicy` + `agent_core.RegisteredTool` 作为前台个人 Wisp 唯一运行时并启用 `hy-memory` `preset='full'`（禁用内置记忆），严禁自研工具循环、会话状态机或信箱调度器；`presence` 的集成契约与版本策略仍待架构负责人确认 | 待指定 |
+| `agent-core` 与 `presence` 的 Library-First 集成方式、边界与版本策略 | **`agent-core` 已确认**：以标准 Python 包依赖接入 **`agent-core[mysql,hy-memory,pdf]@bf7b6e25b5a077588337bac92123ad2eae344a75`**（补齐 `pymupdf`/`Pillow` 视觉阅读依赖，锁定提交不漂移上游 HEAD，禁拷贝源码），强制使用 `agent_core.AgentRuntime` + `agent_core.InboxPolicy` + `agent_core.RegisteredTool` 作为前台个人 Wisp 唯一运行时并启用 `hy-memory` `preset='full'`（禁用内置记忆），严禁自研工具循环、会话状态机或信箱调度器；`presence` 的集成契约与版本策略仍待架构负责人确认 | 待指定 |
 | 关键接口的并发量级、幂等窗口与异常降级策略 | 待业务负责人确认 | 待指定 |

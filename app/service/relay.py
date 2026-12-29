@@ -25,6 +25,7 @@ from .errors import (
 
 if TYPE_CHECKING:
     from .artifact import ArtifactService
+    from .reference import ExternalReferenceService
 
 RelayAction = Literal["reply_direct", "request_owner_review", "reply_after_confirm", "close"]
 OutboundDispatchCallback = Callable[[RelayRecord], Awaitable[bool]]
@@ -69,11 +70,13 @@ class RelayService:
         *,
         policy: WispPolicySettings,
         artifact_service: ArtifactService | None = None,
+        reference_service: ExternalReferenceService | None = None,
     ) -> None:
         self._employee_repo = employee_repo
         self._relay_repo = relay_repo
         self._policy = policy
         self._artifact_service = artifact_service
+        self._reference_service = reference_service
         self._on_outbound_relay: OutboundDispatchCallback | None = None
         self._on_relay_reply_receipt: ReceiptDispatchCallback | None = None
         self._on_owner_direct_reply_notice: OwnerNoticeDispatchCallback | None = None
@@ -100,7 +103,7 @@ class RelayService:
         texts: Sequence[str],
         cited_ids: Sequence[str] = (),
     ) -> None:
-        """程序级守卫：严禁待审或被拒隔离原件的 ID 或正文片段随跨同事协同外泄。"""
+        """程序级守卫：严禁隐藏（private）或敏感原件的 ID 或正文片段随跨同事协同外泄。"""
         if self._artifact_service is None:
             return
         combined_text = "\n".join(t for t in texts if t)
@@ -111,13 +114,13 @@ class RelayService:
             if artifact_id in cited_ids or (combined_text and artifact_id in combined_text):
                 raise BusinessPolicyError(
                     "sealed_artifact_forbidden",
-                    "检测到未审批放行的隔离原件引用，已阻止跨同事转发。",
+                    "检测到隐藏或敏感原件引用，已阻止跨同事转发。",
                 )
             for snippet in snippets:
                 if snippet and snippet in combined_text:
                     raise BusinessPolicyError(
                         "sealed_artifact_forbidden",
-                        "检测到未审批放行的隔离原件正文片段，已阻止跨同事转发。",
+                        "检测到隐藏或敏感原件正文片段，已阻止跨同事转发。",
                     )
 
     async def find_colleagues(
@@ -171,10 +174,12 @@ class RelayService:
         no_reply_needed: bool | None = None,
         correlation_id: str | None = None,
         parent_relay_id: str | None = None,
+        cited_artifact_ids: Sequence[str] = (),
     ) -> tuple[RelayRecord, bool]:
         await self._assert_no_sealed_artifact_leak(
             owner_employee_id,
             texts=(summary, *expected_items),
+            cited_ids=cited_artifact_ids,
         )
         resolved_no_reply = (intent == "notify") if no_reply_needed is None else bool(no_reply_needed)
         try:
@@ -187,9 +192,21 @@ class RelayService:
                 no_reply_needed=resolved_no_reply,
                 correlation_id=correlation_id,
                 parent_relay_id=parent_relay_id,
+                cited_artifact_ids=cited_artifact_ids,
             )
         except Exception as exc:
             raise map_repository_error(exc) from exc
+
+        # 事务提交后才为接收方记录引荐的同事公开原件指针（不影响事务提交或主响应）。
+        if self._reference_service is not None and record.cited_artifact_ids:
+            try:
+                await self._reference_service.record_relay_received_references(
+                    recipient_employee_id=record.to_employee_id,
+                    cited_artifact_ids=record.cited_artifact_ids,
+                    cited_note_ids=(),
+                )
+            except Exception:
+                pass
 
         # 未绑定投递回调或回调异常/返回 False 时，必须诚实标记为未送达。
         delivered = False
@@ -199,6 +216,26 @@ class RelayService:
             except Exception:
                 delivered = False
         return record, delivered
+
+    async def get_relay(
+        self,
+        owner_employee_id: str,
+        *,
+        relay_id: str,
+    ) -> RelayListItem:
+        """实时鉴权读取单条本人参与的协同记录（含 closed 态），非参与方返回 404。"""
+        try:
+            rec = await self._relay_repo.get_for_owner(
+                owner_employee_id=owner_employee_id,
+                relay_id=relay_id,
+            )
+        except Exception as exc:
+            raise map_repository_error(exc) from exc
+        if rec is None:
+            raise ResourceNotFoundError("relay_not_found", "协同记录不存在或无权限访问。")
+        other_id = rec.from_employee_id if rec.to_employee_id == owner_employee_id else rec.to_employee_id
+        other = await self._employee_repo.get_by_id(other_id)
+        return RelayListItem(relay=rec, counterpart_name=other.display_name if other is not None else "未知同事")
 
     async def list_relays(
         self,
@@ -252,6 +289,7 @@ class RelayService:
         action: RelayAction,
         reply_summary: str | None = None,
         cited_note_ids: Sequence[str] = (),
+        cited_artifact_ids: Sequence[str] = (),
         expected_version: int | None = None,
         restricted_relay_id: str | None = None,
     ) -> RelayResolutionOutcome:
@@ -271,15 +309,25 @@ class RelayService:
                 "confirm_reply_main_only",
                 "确认后回复仅允许在主人主会话或确认接口中执行。",
             )
+        if action == "close" and restricted_relay_id is not None:
+            raise BusinessPolicyError(
+                "close_main_only",
+                "关闭协同仅允许在主人主会话或关闭接口中执行。",
+            )
+        if cited_artifact_ids and action not in {"reply_direct", "reply_after_confirm"}:
+            raise BusinessPolicyError(
+                "cited_artifacts_not_allowed_for_action",
+                "仅 reply_direct 与 reply_after_confirm 动作允许携带 cited_artifact_ids，请移除后重试。",
+            )
         if action in {"reply_direct", "reply_after_confirm"}:
             if not reply_summary or not reply_summary.strip():
                 raise InvalidInputError("reply_summary_required", "回复动作必须提供脱敏 reply_summary。")
-        # 受限直答严禁读取任何附件或原件文件（待审原件守卫已前置到 shareable 笔记、主树发信与确认回复边界）。
+        # 受限直答严禁读取任何附件或原件文件（隐藏/敏感原件守卫已前置到 shareable 笔记、主树发信与确认回复边界）。
         if action == "reply_after_confirm":
             await self._assert_no_sealed_artifact_leak(
                 owner_employee_id,
                 texts=(reply_summary or "",),
-                cited_ids=cited_note_ids,
+                cited_ids=(*cited_note_ids, *cited_artifact_ids),
             )
 
         try:
@@ -302,6 +350,7 @@ class RelayService:
                     expected_version=resolved_version,
                     reply_summary=reply_summary or "",
                     cited_note_ids=cited_note_ids,
+                    cited_artifact_ids=cited_artifact_ids,
                 )
                 relay, no_change = updated, False
             elif action == "request_owner_review":
@@ -318,6 +367,7 @@ class RelayService:
                     expected_version=resolved_version,
                     reply_summary=reply_summary or "",
                     cited_note_ids=cited_note_ids,
+                    cited_artifact_ids=cited_artifact_ids,
                 )
                 relay, no_change = updated, False
             elif action == "close":
@@ -336,6 +386,19 @@ class RelayService:
         owner_notice_delivered: bool | None = None
         # 事务提交成功后才允许外发回执或触发待确认提醒，确保回滚零外发。
         if not no_change:
+            if (
+                self._reference_service is not None
+                and action in {"reply_direct", "reply_after_confirm"}
+                and (relay.cited_artifact_ids or relay.cited_note_ids)
+            ):
+                try:
+                    await self._reference_service.record_relay_received_references(
+                        recipient_employee_id=relay.from_employee_id,
+                        cited_artifact_ids=relay.cited_artifact_ids,
+                        cited_note_ids=relay.cited_note_ids,
+                    )
+                except Exception:
+                    pass
             if action in {"reply_direct", "reply_after_confirm", "close"}:
                 delivered = False
                 if self._on_relay_reply_receipt is not None:

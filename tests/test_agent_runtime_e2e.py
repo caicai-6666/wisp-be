@@ -9,7 +9,7 @@ import pytest
 from agent_core import ToolRegistry
 from agent_core.core.tool.hooks import ToolHookContext
 
-from app.agent.runtime import WispAgentManager
+from app.agent.wisp import WispAgentManager
 from app.config import Settings, load_settings
 from app.config.app import AppSettings
 from app.config.llm import LLMSettings
@@ -26,7 +26,7 @@ from app.service.errors import BusinessPolicyError, ResourceNotFoundError
 from app.service.guidance_note import GuidanceNoteService
 from app.service.relay import RelayService
 from app.service.work_note import WorkNoteService
-from app.tool import build_foreground_wisp_tools
+from app.agent.wisp.tool import build_foreground_wisp_tools
 from tests.fakes import (
     FakeChatProvider,
     FakeHyMemoryClient,
@@ -36,8 +36,20 @@ from tests.fakes import (
 )
 
 
-def _build_env(mysql: MySQLResource, tmp_path: Path):
+def _build_env(
+    mysql: MySQLResource,
+    tmp_path: Path,
+    *,
+    context_window_tokens: int | None = None,
+    max_completion_tokens: int | None = None,
+):
     base = load_settings()
+    llm_kwargs: dict[str, int] = {}
+    if context_window_tokens is not None:
+        llm_kwargs["context_window_tokens"] = context_window_tokens
+    if max_completion_tokens is not None:
+        llm_kwargs["max_completion_tokens"] = max_completion_tokens
+    llm_settings = LLMSettings(**llm_kwargs)
     settings = Settings(
         app=AppSettings(
             data_dir=tmp_path / "data",
@@ -54,7 +66,7 @@ def _build_env(mysql: MySQLResource, tmp_path: Path):
             embedding_model="fake-hm-emb",
             embedding_dims=64,
         ),
-        llm=LLMSettings(),
+        llm=llm_settings,
     )
     emp_repo = EmployeeRepository(mysql)
     art_repo = ArtifactRepository(mysql)
@@ -169,7 +181,12 @@ async def test_plan_a_direct_reply_isolated_and_main_session_blocked(
 
         def _eval_step1(messages, tools, _idx):
             tool_names = {t["function"]["name"] for t in (tools or [])}
-            assert tool_names == {"recall_my_context", "resolve_relay", "finish_task"}
+            assert tool_names == {
+                "recall_my_context",
+                "read_shareable_work_note",
+                "resolve_relay",
+                "finish_task",
+            }
             joined = json.dumps(messages, ensure_ascii=False)
             assert "秘密暗号_PRIVATE_HISTORY_7788" not in joined
             assert "无关传话_CAROL_RELAY_4433" not in joined
@@ -475,22 +492,11 @@ async def test_dynamic_snapshot_no_summary_exact_count_and_business_guards(
             )
         assert leak_text_exc.value.code == "sealed_artifact_forbidden"
 
-        # 审批通过后允许正常引用传递
-        approver = AuthenticatedEmployee(
-            employee_id="emp-app",
-            auth_subject="sub-app",
-            display_name="审批人",
-            department="安全",
-            title="主管",
-            wisp_tree_id="tree-app",
-            voice_dnd=False,
-            is_approver=True,
-        )
-        await env["artifact_svc"].approve_or_reject_artifact(
-            approver,
-            owner_employee_id=alice.employee_id,
+        # 切换为公开后允许正常引用传递
+        await env["artifact_svc"].update_visibility(
+            alice.employee_id,
             artifact_id=sealed.artifact.artifact_id,
-            target_status="approved",
+            visibility="shareable",
         )
 
         async def _ok_out(_r) -> bool:
@@ -529,7 +535,7 @@ async def test_artifact_cross_owner_isolation_and_frozen_avatar_guidance(
         uploaded = await env["artifact_svc"].upload_artifact(
             alice.employee_id, filename="ledger.csv", content_bytes="项目,金额\nA,100".encode("utf-8"), mime_type="text/csv"
         )
-        assert uploaded.artifact.approval_status == "pending"
+        assert uploaded.artifact.visibility == "private"
         with pytest.raises(ResourceNotFoundError):
             await env["artifact_svc"].inspect_artifact(bob.employee_id, artifact_id=uploaded.artifact.artifact_id)
 
@@ -549,6 +555,12 @@ async def test_artifact_cross_owner_isolation_and_frozen_avatar_guidance(
                 "read_memory_overview",
                 "recall_memory",
                 "list_memories",
+                "read_owner_work_notes",
+                "inspect_owner_work_note",
+                "read_owner_relays",
+                "list_owner_artifacts",
+                "inspect_owner_artifact",
+                "list_active_guidance_notes",
                 "leave_guidance_note",
                 "finish_task",
             }
@@ -610,14 +622,14 @@ async def test_restricted_eval_zero_artifact_and_other_relay_reads_plus_create_f
             employee_id="emp-z-b", display_name="零读乙", auth_subject="sub-zb", wisp_tree_id="tree-zb"
         )
 
-        # 上传与问题无关的 pending memo.txt
+        # 上传与问题无关的 private memo.txt
         memo = await artifact_svc.upload_artifact(
             bob.employee_id,
             filename="memo.txt",
             content_bytes="无关待审备忘录内容_99112233".encode("utf-8"),
             mime_type="text/plain",
         )
-        assert memo.artifact.approval_status == "pending"
+        assert memo.artifact.visibility == "private"
 
         # 笔记 shareable 入口拦截 pending 原件 ID 与正文片段；private 仍可写入
         priv_memo_note = (
@@ -663,6 +675,7 @@ async def test_restricted_eval_zero_artifact_and_other_relay_reads_plus_create_f
 
         # 给 list_artifacts / artifacts 下 Path.read_bytes / RelayRepository.list_for_owner 安装 spy
         counts = {"list_artifacts": 0, "read_bytes": 0, "list_relays": 0}
+        list_artifact_visibilities: list[object] = []
         orig_list_artifacts = ArtifactService.list_artifacts
         orig_read_bytes = Path.read_bytes
         orig_list_relays = RelayRepository.list_for_owner
@@ -670,6 +683,7 @@ async def test_restricted_eval_zero_artifact_and_other_relay_reads_plus_create_f
 
         async def _spy_list_artifacts(self, *args, **kwargs):
             counts["list_artifacts"] += 1
+            list_artifact_visibilities.append(kwargs.get("visibility"))
             return await orig_list_artifacts(self, *args, **kwargs)
 
         def _spy_read_bytes(self: Path):
@@ -685,9 +699,13 @@ async def test_restricted_eval_zero_artifact_and_other_relay_reads_plus_create_f
         monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
         monkeypatch.setattr(RelayRepository, "list_for_owner", _spy_list_relays)
 
-        def _finish_eval_check(_messages, _tools, _idx):
-            # 在受限评估视图内部完成 recall_my_context + resolve_relay(reply_direct) 后、主树收件任务启动前，三项严格 0 次。
-            assert counts == {"list_artifacts": 0, "read_bytes": 0, "list_relays": 0}, counts
+        def _finish_eval_check(messages, _tools, _idx):
+            # 受限评估视图内仅允许按 visibility='shareable' 查本人公开原件元数据；零读盘、零无关传话、且绝不泄露 private memo.txt。
+            assert counts["read_bytes"] == 0 and counts["list_relays"] == 0, counts
+            assert list_artifact_visibilities == ["shareable"], list_artifact_visibilities
+            joined = json.dumps(messages, ensure_ascii=False)
+            assert "memo.txt" not in joined
+            assert "无关待审备忘录内容_99112233" not in joined
             return make_finish_completion("已完成直答。")
 
         chat.enqueue(
@@ -708,7 +726,8 @@ async def test_restricted_eval_zero_artifact_and_other_relay_reads_plus_create_f
         await manager.evaluate_inbound_relay_restricted(bob, ask)
         await manager.wait_background_tasks()
 
-        assert counts["list_artifacts"] == 0 and counts["read_bytes"] == 0, counts
+        assert counts["read_bytes"] == 0, counts
+        assert list_artifact_visibilities == ["shareable"], list_artifact_visibilities
         updated = await relay_repo.get_for_owner(owner_employee_id=bob.employee_id, relay_id=ask.relay_id)
         assert updated is not None and updated.status == "answered_direct"
 

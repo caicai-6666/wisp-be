@@ -1,32 +1,36 @@
-"""HTTP/SSE 路由、HS256 认证、审批白名单、纠偏冲突脱敏与断点续传集成测试。"""
+"""HTTP/SSE 路由、Redis 会话认证、原件透明度/物理删除、纠偏冲突脱敏与断点续传集成测试。"""
 
 from __future__ import annotations
 
-import json
-import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings, load_settings
+from app.config import Settings
 from app.config.app import AppSettings
+from app.config.auth import AuthSettings
 from app.config.llm import LLMSettings
 from app.config.wisp import HyMemorySettings, WispPolicySettings
 from app.infrastructure.mysql import MySQLResource
+from app.infrastructure.redis import RedisResource
 from app.main import create_app
 from app.repository.employee import EmployeeRepository
 from app.repository.relay import RelayRepository
 from app.repository.work_note import WorkNoteRepository
-from app.service.auth import issue_access_token
+from app.service.work_note import WorkNoteService
+from app.service.auth import RedisSessionStore
 from tests.fakes import FakeChatProvider, FakeHyMemoryClient, make_fake_hy_memory_factory, make_finish_completion
 
 _SECRET = "t012-integration-secret-key-min-32-chars"
 _API = "/artisan-engine/wisp/api"
 
 
-def _make_settings(mysql: MySQLResource, tmp_path: Path, *, approvers: tuple[str, ...] = ("sub-approver",)) -> Settings:
-    base = load_settings()
+def _make_settings(
+    mysql: MySQLResource,
+    redis: RedisResource,
+    tmp_path: Path,
+) -> Settings:
     return Settings(
         app=AppSettings(
             data_dir=tmp_path / "data",
@@ -35,12 +39,13 @@ def _make_settings(mysql: MySQLResource, tmp_path: Path, *, approvers: tuple[str
             access_token_expire_minutes=60,
         ),
         mysql=mysql.settings,
+        redis=redis.settings,
+        auth=AuthSettings(session_ttl_seconds=604800),
         wisp=WispPolicySettings(
             max_hops=3,
             voice_proactive_enabled=True,
             voice_cooldown_seconds=5,
             guidance_max_active=5,
-            approver_auth_subjects=approvers,
         ),
         hy_memory=HyMemorySettings(storage_dir=tmp_path / "hm"),
         llm=LLMSettings(),
@@ -48,8 +53,9 @@ def _make_settings(mysql: MySQLResource, tmp_path: Path, *, approvers: tuple[str
 
 
 @pytest.mark.asyncio
-async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
+async def test_http_auth_sse_upload_visibility_and_conflict_sanitization(
     isolated_mysql: MySQLResource,
+    isolated_redis: RedisResource,
     tmp_path: Path,
 ) -> None:
     emp_repo = EmployeeRepository(isolated_mysql)
@@ -62,11 +68,11 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
         auth_subject="sub-alice-h",
         wisp_tree_id="tree-h-alice",
     )
-    approver = await emp_repo.create(
-        employee_id="emp-h-approver",
-        display_name="Approver",
-        auth_subject="sub-approver",
-        wisp_tree_id="tree-h-approver",
+    bob = await emp_repo.create(
+        employee_id="emp-h-bob",
+        display_name="Bob",
+        auth_subject="sub-bob-h",
+        wisp_tree_id="tree-h-bob",
     )
     inactive = await emp_repo.create(
         employee_id="emp-h-inactive",
@@ -76,19 +82,22 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
         status="inactive",
     )
 
-    alice_token = issue_access_token(auth_subject=alice.auth_subject, secret_key=_SECRET)
-    approver_token = issue_access_token(auth_subject=approver.auth_subject, secret_key=_SECRET)
-    inactive_token = issue_access_token(auth_subject=inactive.auth_subject, secret_key=_SECRET)
-    expired_token = issue_access_token(
-        auth_subject=alice.auth_subject,
-        secret_key=_SECRET,
-        now_ts=int(time.time()) - 7200,
+    sessions = RedisSessionStore(isolated_redis, ttl_seconds=604800)
+    alice_token, *_ = await sessions.create(
+        employee_id=alice.employee_id, auth_subject=alice.auth_subject, provider="web_pin"
     )
+    bob_token, *_ = await sessions.create(
+        employee_id=bob.employee_id, auth_subject=bob.auth_subject, provider="web_pin"
+    )
+    inactive_token, *_ = await sessions.create(
+        employee_id=inactive.employee_id, auth_subject=inactive.auth_subject, provider="web_pin"
+    )
+    expired_token = "nonexistent-or-expired-opaque-session-token"
 
     chat = FakeChatProvider([make_finish_completion("你好，这里是灵犀 SSE 流回复。")])
     hm = FakeHyMemoryClient()
     app = create_app(
-        settings=_make_settings(isolated_mysql, tmp_path),
+        settings=_make_settings(isolated_mysql, isolated_redis, tmp_path),
         manage_db_lifespan=True,
         chat_provider=chat,
         hy_memory_client_factory=make_fake_hy_memory_factory(hm),
@@ -115,9 +124,9 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
         ).status_code == 403
 
         alice_headers = {"Authorization": f"Bearer {alice_token}"}
-        approver_headers = {"Authorization": f"Bearer {approver_token}"}
+        bob_headers = {"Authorization": f"Bearer {bob_token}"}
 
-        # 3. 文件上传 + 默认 pending + 非审批人拒绝(403) + 白名单审批人通过(200)
+        # 3. 文件上传默认 private -> 本人切换 shareable -> 旧 /approval 与 /withdraw 返回 404
         up = client.post(
             f"{_API}/artifacts/upload",
             headers=alice_headers,
@@ -126,25 +135,43 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
         assert up.status_code == 201, up.text
         up_data = up.json()
         aid = up_data["artifact"]["artifact_id"]
-        assert up_data["artifact"]["approval_status"] == "pending"
+        assert up_data["artifact"]["visibility"] == "private"
+        assert up_data["artifact"]["owner_employee_id"] == alice.employee_id
+        assert up_data["artifact"]["owner_display_name"] == "Alice"
+        assert "approval_status" not in up_data["artifact"]
         assert up_data["attachment_type"] is None
-        assert "pending" in up_data["supplemental_entry"]
+        assert "private" in up_data["supplemental_entry"]
 
-        deny = client.post(
-            f"{_API}/artifacts/{aid}/approval",
-            headers={**alice_headers, "X-Role": "admin", "X-Approver": "true"},
-            json={"owner_employee_id": alice.employee_id, "target_status": "approved"},
+        assert (
+            client.post(
+                f"{_API}/artifacts/{aid}/approval",
+                headers=bob_headers,
+                json={"owner_employee_id": alice.employee_id, "target_status": "approved"},
+            ).status_code
+            == 404
         )
-        assert deny.status_code == 403
-        assert deny.json()["code"] == "approver_required"
+        assert (
+            client.post(f"{_API}/artifacts/{aid}/withdraw", headers=alice_headers).status_code
+            == 404
+        )
 
-        ok_approve = client.post(
-            f"{_API}/artifacts/{aid}/approval",
-            headers=approver_headers,
-            json={"owner_employee_id": alice.employee_id, "target_status": "approved"},
+        # 他人无法切换可见性
+        assert (
+            client.patch(
+                f"{_API}/artifacts/{aid}/visibility",
+                headers=bob_headers,
+                json={"visibility": "shareable"},
+            ).status_code
+            == 404
         )
-        assert ok_approve.status_code == 200
-        assert ok_approve.json()["approval_status"] == "approved"
+        # 本人切换公开
+        vis_art = client.patch(
+            f"{_API}/artifacts/{aid}/visibility",
+            headers=alice_headers,
+            json={"visibility": "shareable"},
+        )
+        assert vis_art.status_code == 200
+        assert vis_art.json()["visibility"] == "shareable"
 
         # 4. 对话 SSE 流 + 断点续传 + 跨员工读取 404
         with client.stream(
@@ -174,33 +201,50 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
 
         assert client.get(
             f"{_API}/chat/tasks/{task_id}/stream",
-            headers=approver_headers,
+            headers=bob_headers,
         ).status_code == 404
 
-        # 5. 工作笔记纠偏幂等键冲突脱敏返回 409（严禁透出 IntegrityError / Duplicate entry）
+        # 5. 工作笔记活文档纠偏与版本冲突脱敏返回 409（严禁透出 IntegrityError / Duplicate entry / SQL）
+        note_svc = WorkNoteService(note_repo, data_dir=tmp_path / "data")
         n1 = (
-            await note_repo.create_idempotent(
-                owner_employee_id=alice.employee_id,
-                idempotency_key="dup-key-existing",
-                category="fact",
+            await note_svc.create_note(
+                alice.employee_id,
+                relative_path="security/note-1.md",
+                description="笔记一",
                 content="笔记一",
+                category="fact",
+                idempotency_key="dup-key-existing",
             )
         ).note
         n2 = (
-            await note_repo.create_idempotent(
-                owner_employee_id=alice.employee_id,
-                idempotency_key="other-key-2",
-                category="fact",
+            await note_svc.create_note(
+                alice.employee_id,
+                relative_path="security/note-2.md",
+                description="笔记二",
                 content="笔记二",
+                category="fact",
+                idempotency_key="other-key-2",
             )
         ).note
+        updated_ok = client.post(
+            f"{_API}/work-notes/{n2.note_id}/correct",
+            headers=alice_headers,
+            json={
+                "corrected_content": "活文档原地更新正文",
+                "expected_version": n2.version,
+            },
+        )
+        assert updated_ok.status_code == 200
+        assert updated_ok.json()["new_note"]["note_id"] == n2.note_id
+        assert updated_ok.json()["new_note"]["version"] == n2.version + 1
+        assert updated_ok.json()["new_note"]["relative_path"] == "security/note-2.md"
+
         conflict = client.post(
             f"{_API}/work-notes/{n2.note_id}/correct",
             headers=alice_headers,
             json={
-                "corrected_content": "尝试复用幂等键",
+                "corrected_content": "过期版本覆写尝试",
                 "expected_version": n2.version,
-                "idempotency_key": "dup-key-existing",
             },
         )
         assert conflict.status_code == 409
@@ -208,7 +252,7 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
         assert "IntegrityError" not in payload_text
         assert "Duplicate entry" not in payload_text
         assert "SELECT" not in payload_text
-        assert conflict.json()["code"] == "note_idempotency_conflict"
+        assert conflict.json()["code"] == "note_version_conflict"
 
         # 6. 可见性切换与撤回
         vis = client.patch(
@@ -227,7 +271,7 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
 
         # 7. 协同列表（默认排除 closed，显式 status_filter=closed 可查）与关闭
         r_notify = await relay_repo.create_outbound(
-            owner_employee_id=approver.employee_id,
+            owner_employee_id=bob.employee_id,
             to_employee_id=alice.employee_id,
             intent="notify",
             summary="已关闭通知测试",
@@ -241,6 +285,23 @@ async def test_http_auth_sse_upload_approval_and_conflict_sanitization(
         assert closed_list.status_code == 200
         assert any(it["relay_id"] == r_notify.relay_id for it in closed_list.json())
 
-        # 8. OpenAPI 无 /dev 前缀
+        # 8. 已下线的 guidance-notes 与旧原件审批/撤回接口均返回 404 且不在 OpenAPI 暴露
+        assert client.get(f"{_API}/guidance-notes", headers=alice_headers).status_code == 404
+        assert (
+            client.post(
+                f"{_API}/guidance-notes/00000000-0000-4000-8000-000000000001/dismiss",
+                headers=alice_headers,
+                json={"expected_version": 1},
+            ).status_code
+            == 404
+        )
+
+        # 9. OpenAPI 无 /dev 前缀、无旧接口与旧字段
         schema = client.get("/openapi.json").json()
+        raw_schema = str(schema)
         assert all("/dev/" not in path for path in schema["paths"])
+        assert not any("guidance-notes" in path for path in schema["paths"])
+        assert not any(path.endswith("/approval") for path in schema["paths"])
+        assert not any(path.startswith(f"{_API}/artifacts/") and path.endswith("/withdraw") for path in schema["paths"])
+        assert "approval_status" not in raw_schema
+        assert "is_approver" not in raw_schema
